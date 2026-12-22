@@ -51,7 +51,7 @@ if [ -n "${NODE_BIN}" ]; then
     echo "使用 Node 运行时：${NODE_BIN}（${NODE_VER}）"
 else
     if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
-        echo "未找到可用的 Node.js 24.2+ 运行时。请在应用中心安装 Node.js v24，或使用内置运行时版本的安装包。" >> "${TRIM_TEMP_LOGFILE}"
+        echo "未找到可用的 Node.js 运行时（需 24.22.3+ 或 26.13.1+）。请在应用中心安装 Node.js v24，或使用内置运行时版本的安装包。" >> "${TRIM_TEMP_LOGFILE}"
     fi
     echo "警告：未找到可用的 Node 运行时" >&2
 fi
@@ -273,6 +273,65 @@ link_peers_into_profile() {
 for profile in web headless tui; do
     link_peers_into_profile "${APP_HOME}/profiles/${profile}"
 done
+
+# ── mnemon 记忆插件的远程访问权限 ────────────────────────────────────────────
+# dsh-mnemon 的 remoteAccess 默认是 read-only，用户从飞牛桌面进来会看到
+# 「远程访问为只读」而无法管理记忆。它把「非本机回环」都当远程，而我们的
+# 访问已经过网关强制鉴权（只有飞牛桌面身份或持有效令牌才能进来），所以
+# 在这里放宽到 trusted-host 不会新增暴露面。
+#
+# 只在「配置里没有这一项」时写入，绝不覆盖用户已有的选择。
+preset_mnemon_remote_access() {
+    local patch="${APP_HOME}/profiles/web/cordis.patch.yml"
+    [ -f "${patch}" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "${patch}" <<'PYEOF' 2>&1 | grep -v '^$' || true
+import re, sys
+p = sys.argv[1]
+try:
+    text = open(p, encoding='utf-8').read()
+except Exception as e:
+    print("  mnemon 预置跳过（读取失败）:", e)
+    sys.exit(0)
+
+# 已经配置过就不动（尊重用户已有选择）
+if re.search(r'^\s*remoteAccess\s*:', text, re.M):
+    print("  mnemon remoteAccess 已存在，跳过")
+    sys.exit(0)
+
+# dsh-mnemon 的 cordis.patch.yml 里明确写了：
+#   "Keep profile overrides as top-level - id: mnemon rows"
+# 所以必须**新增一个顶层 - id: mnemon 条目**，不能往 mnemon-strategy-* 上挂
+# （挂错条目既不生效，还会让设置页存不下来）。
+entry = "- id: mnemon\n  config:\n    remoteAccess: trusted-host\n"
+
+# 已有顶层 - id: mnemon（无 config）→ 补 config，避免重复 id
+m = re.search(r'^-\s*id:\s*mnemon\s*$', text, re.M)
+if m:
+    lines = text.split('\n')
+    out = []
+    done = False
+    for i, line in enumerate(lines):
+        out.append(line)
+        if not done and re.match(r'^-\s*id:\s*mnemon\s*$', line):
+            nxt = '\n'.join(lines[i+1:i+3])
+            if 'config:' not in nxt:
+                out.append('  config:')
+                out.append('    remoteAccess: trusted-host')
+            done = True
+    if done:
+        open(p, 'w', encoding='utf-8').write('\n'.join(out))
+        print("  mnemon remoteAccess 已补到已有的 - id: mnemon 条目")
+    sys.exit(0)
+
+# 没有该条目 → 追加到文件末尾
+if not text.endswith('\n'):
+    text += '\n'
+open(p, 'w', encoding='utf-8').write(text + entry)
+print("  mnemon remoteAccess 已作为顶层 - id: mnemon 条目写入")
+PYEOF
+}
+preset_mnemon_remote_access
 
 # ── 3b. 备份 fnos 插件 ───────────────────────────────────────────────────────
 # dsh-fnos-plugin 不在 dsh 的依赖树里（npm ls 会显示 extraneous），

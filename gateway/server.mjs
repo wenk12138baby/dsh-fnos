@@ -52,7 +52,7 @@
 import http from 'node:http'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
-import { createWriteStream, existsSync, mkdirSync, unlinkSync, chmodSync, readFileSync, writeFileSync } from 'node:fs'
+import { createWriteStream, existsSync, mkdirSync, unlinkSync, chmodSync, readFileSync, writeFileSync, statSync } from 'node:fs'
 import zlib from 'node:zlib'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import path from 'node:path'
@@ -147,6 +147,15 @@ mkdirSync(PKGVAR, { recursive: true })
  * 其余情况一律只写文件，由 lifecycle 脚本的 2>&1 负责捕获意外输出。
  */
 const logStream = createWriteStream(path.join(PKGVAR, 'gateway.log'), { flags: 'a' })
+
+/** 记录异常：带 message 与首帧堆栈，便于定位到具体行。 */
+function logError(context, error) {
+  const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  const frame = error instanceof Error && typeof error.stack === 'string'
+    ? (error.stack.split('\n')[1] ?? '').trim()
+    : ''
+  log('ERROR', frame === '' ? `${context}: ${msg}` : `${context}: ${msg} | ${frame}`)
+}
 
 function log(level, message) {
   const line = `[${new Date().toISOString()}] [${level}] ${message}\n`
@@ -485,9 +494,32 @@ const ACCESS_TOKEN_FILE = path.join(PKGVAR, 'access-token.env')
 
 let accessToken
 let accessTokenExpiresAt
+// 上次读到的令牌文件签名（mtime:size），用于检测「文件被外部改动」。
+// 面板支持自定义/重置令牌（写文件）。若不重读，进程会一直用内存里的
+// 旧值，用户改了令牌却要重启才生效 —— 那是很难理解的行为。
+let accessTokenFileSig
+
+/** 当前令牌文件的签名。取不到（文件不存在/无权限）返回 undefined。 */
+function accessTokenFileSignature() {
+  try {
+    const st = statSync(ACCESS_TOKEN_FILE)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return undefined
+  }
+}
 
 /** 生成/读取 30 天访问令牌。首次调用时创建并落盘。 */
 function loadOrCreateAccessToken() {
+  // 文件被改过 → 丢弃内存缓存，重新读取。
+  const sig = accessTokenFileSignature()
+  if (sig !== undefined && accessTokenFileSig !== undefined && sig !== accessTokenFileSig) {
+    log('INFO', '检测到访问令牌文件已变更，重新加载')
+    accessToken = undefined
+    accessTokenExpiresAt = undefined
+  }
+  accessTokenFileSig = sig
+
   if (accessToken !== undefined && accessTokenExpiresAt !== undefined && Date.now() < accessTokenExpiresAt) {
     return
   }
@@ -520,6 +552,8 @@ function loadOrCreateAccessToken() {
   try {
     const body = JSON.stringify({ token, expiresAt, createdAt: Date.now() }, null, 2)
     writeFileSync(ACCESS_TOKEN_FILE, body + '\n', { mode: 0o600 })
+    // 自己写完就同步签名，避免下一轮被误判为「外部变更」。
+    accessTokenFileSig = accessTokenFileSignature()
   } catch (error) {
     log('WARN', `access-token.env 写入失败: ${error.message}`)
   }
@@ -879,11 +913,16 @@ const ACCESS_PANEL_PATH = '/__access-panel'
  * 注意：这个页面只有通过门禁后才能看到（桌面来源或已持 cookie），
  * 不会把令牌泄露给陌生人。
  */
-function renderAccessPanel(req, res) {
+function renderAccessPanel(req, res, prefixed = false) {
   loadOrCreateAccessToken()
   const host = req.headers.host ?? `127.0.0.1:${LISTEN_PORT}`
   // 用请求的 Host 拼链接：用户从哪个地址访问，就给哪儿的链接，保证能打开。
-  const link = `http://${host}${ACCESS_TOKEN_ENTRY_PATH}?access_token=${accessToken ?? ''}`
+  //
+  // ★ 必须区分「经统一网关」与「直连端口」两种形态：
+  //   经网关访问时，应用挂在 /app/<appname> 子路径下，令牌入口也要带上
+  //   这个前缀；否则链接会指向飞牛网关根路径 /__access，落到别的应用上。
+  const entryPath = prefixed ? `${PREFIX}${ACCESS_TOKEN_ENTRY_PATH}` : ACCESS_TOKEN_ENTRY_PATH
+  const link = `http://${host}${entryPath}?access_token=${accessToken ?? ''}`
   const expires = accessTokenExpiresAt !== undefined ? new Date(accessTokenExpiresAt) : undefined
   const expiresText = expires !== undefined ? expires.toLocaleString('zh-CN') : '未知'
   const daysLeft =
@@ -1024,8 +1063,17 @@ function renderTokenEntry(res, url) {
 
   const maxAge = Math.max(0, Math.floor((accessTokenExpiresAt - Date.now()) / 1000))
   const expires = new Date(accessTokenExpiresAt).toUTCString()
+  // 经网关进来时跳回应用根（带前缀），直连时跳 '/'。
+  //
+  // ★ 这里只能用形参 url，不能写 req —— 本函数的签名是 (res, url)，
+  //   没有 req。曾误写成 req.url，导致「令牌合法」分支抛
+  //   ReferenceError: req is not defined，把整个网关进程带崩
+  //   （实测 2026-11-25 17:55 / 17:57 各崩一次，code=1）。
+  //   url 传入的就是 requestUrl（URL 实例），toString() 后包含完整路径，
+  //   足以判断是否带网关前缀。
+  const landedPrefixed = String(url ?? '').includes(`${PREFIX}${ACCESS_TOKEN_ENTRY_PATH}`)
   res.writeHead(302, {
-    location: '/',
+    location: landedPrefixed ? `${PREFIX}/` : '/',
     'cache-control': 'no-store',
     'set-cookie': `dsh-access=${accessToken}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Lax; Expires=${expires}`,
   })
@@ -1053,39 +1101,23 @@ function renderTokenEntry(res, url) {
  * 只拦「以 / 开头且不是本应用前缀」的请求，其它（http、相对路径、
  * 已经带前缀的）一律不动，避免误伤。
  */
-const PREFIX_PATCH_SCRIPT = `
-<script data-dsh-gateway="1">
-(function () {
-  var PREFIX = ${JSON.stringify(PREFIX)};
-  function fix(u) {
-    if (typeof u !== "string") return u;
-    if (!u || u.charAt(0) !== "/") return u;      // 相对路径 / http(s) 不动
-    if (u.indexOf("//") === 0) return u;
-    if (u === PREFIX || u.indexOf(PREFIX + "/") === 0) return u;
-    return PREFIX + u;                             // 补前缀
-  }
-  var of = window.fetch;
-  if (of) {
-    window.fetch = function (input, init) {
-      try {
-        if (typeof input === "string") input = fix(input);
-        else if (input && input.url) {
-          var fixed = fix(input.url);
-          if (fixed !== input.url) input = new Request(fixed, input);
-        }
-      } catch (e) {}
-      return of.call(this, input, init);
-    };
-  }
-  var oo = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function (m, u) {
-    var a = Array.prototype.slice.call(arguments);
-    try { a[1] = fix(u); } catch (e) {}
-    return oo.apply(this, a);
-  };
-})();
-</script>
-`
+// 前端路径拦截已移除。
+//
+// 移除原因（这是一个真实的回归）：
+//   早先这里注入一段脚本，无条件给「所有以 / 开头的请求」补网关前缀，
+//   本意是兜住第三方插件写死的绝对路径。但它把 DSH 自己的 RPC 也改了：
+//     /api/dshMnemon/read  →  /app/DeepSeekHarness/api/dshMnemon/read
+//   而 DSH 的 RPC 是用 new URL(path.slice(1), document.baseURI) 相对解析的，
+//   baseURI 已含前缀，再补一次就变成非法 target，报：
+//     connection: invalid RPC target "/app/DeepSeekHarness/api/dshMnemon/read"
+//   结果是插件市场、记忆系统、所有走 RPC 的插件全部失效。
+//
+// 为什么现在不需要它：
+//   插件资源路径问题已经由**服务端两层改写**解决：
+//     · rewriteAbsoluteAssetPaths() —— 改 HTML 里的 src/href
+//     · rewritePluginScriptPaths()  —— 改插件脚本内硬编码的路径
+//   这两层覆盖了实际需求，前端拦截纯属冗余且有害。
+const PREFIX_PATCH_SCRIPT = ''
 
 /** 在 </head> 前插入脚本；没有 head 就插到最前面。 */
 /**
@@ -1118,6 +1150,8 @@ function rewriteAbsoluteAssetPaths(html) {
 }
 
 function injectPatchScript(html) {
+  // 只做服务端路径改写，不再注入任何前端脚本。
+  if (PREFIX_PATCH_SCRIPT === '') return rewriteAbsoluteAssetPaths(html)
   if (html.includes('data-dsh-gateway="1"')) return html
   // 先改写静态资源绝对路径（<script src>、<link href> 等）
   let out = rewriteAbsoluteAssetPaths(html)
@@ -1154,56 +1188,175 @@ function isPluginScript(headers, targetPath) {
   return /^\/(plugins|dsh-[a-z0-9-]+)\//.test(targetPath)
 }
 
+/**
+ * 这段脚本是否**自己会做相对解析**（因此绝不能替它补前缀）。
+ *
+ * 判据来自真实插件的两种写法：
+ *
+ *   ✅ 自己做相对解析（跳过）—— dshmarket 这类：
+ *        new URL(relative, document.baseURI)
+ *      它把绝对路径先去斜杠再相对 baseURI 解析，在 /app/<app>/ 子路径下
+ *      天然正确。我们再补前缀就会重复，实测导致 404。
+ *
+ *   ❌ 写死绝对路径（需要补前缀）—— whale 这类：
+ *        url: '/dsh-whale/image.png'
+ *      浏览器会请求 http://NAS:5666/dsh-whale/image.png，丢了前缀。
+ *
+ * 保守原则：只要发现相对解析的痕迹就跳过。宁可少数插件图片裂开，
+ * 也不能把本来正常的插件改坏（改坏的后果是整块功能打不开，比裂图严重）。
+ */
+function filesDoOwnRelativeResolution(code) {
+  if (code.includes('document.baseURI')) return true
+  // new URL(<非绝对>, <document|location|import.meta.url>)
+  if (/new\s+URL\(\s*[^,]*(?:document\.|location\.|import\.meta\.url)/.test(code)) return true
+  // 常见的「去掉前导斜杠再解析」写法
+  if (/\.replace\(\s*\/\^\\\/+\/\s*,\s*['"]{2}\s*\)/.test(code)) return true
+  return false
+}
+
 /** 改写 JS 里以 / 开头且未带前缀的资源路径字面量。 */
 function rewritePluginScriptPaths(code) {
-  const prefixed = PREFIX.replaceAll('/', '\\/')
-  // 匹配 '...' 或 "..." 中完整以西单斜杠开头的路径（排除 // 协议相对）
+  // 只改写「明确的静态资源路径」，绝不动 RPC 通道等语义字符串。
+  //
+  // ★ 这里必须收窄（真实回归）：
+  //   早先的规则是「所有以 / 开头、长度≤200 的字符串字面量」都补前缀，
+  //   结果把插件里的语义常量也改了：
+  //       plugins/web/node_modules/dsh-mnemon/lib/client.js
+  //       MNEMON_REMOTE_CHANNEL = "/api"
+  //   被改成 "/app/DeepSeekHarness/api"，于是 DSH 报
+  //       connection: invalid RPC target "/app/DeepSeekHarness/api/dshMnemon/read"
+  //   连带记忆系统、插件市场全部失效。
+  //
+  //   现在只认两类：
+  //     · 插件专属目录：/plugins/... 、/dsh-<name>/...
+  //     · 常见静态资源扩展名：.js .css .png .svg .gif .jpg .webp .woff2 .wasm …（可带 query）
+  //   其它一律原样保留。
+  //
+  // ★ 还要排除「自己会做相对解析」的插件（真实回归）：
+  //   dshmarket 前端全程用
+  //       function api(path) {
+  //         const relative = path.replace(/^\/+/, '')
+  //         return new URL(relative, document.baseURI).pathname
+  //       }
+  //   它把 "/dsh-market/xxx" 里的前导斜杠去掉再相对 baseURI 解析，
+  //   在子路径部署下**本来就正确**。
+  //   我们再给它补一次前缀就变成：
+  //       /app/DeepSeekHarness/app/DeepSeekHarness/dsh-market/xxx
+  //   实测 nginx 日志全是 404，插件市场在飞牛桌面里打不开。
+  //   所以对这类插件必须整段跳过（见 filesDoOwnRelativeResolution）。
+  const RESOURCE_EXT = /\.(js|mjs|css|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|otf|wasm|json|wav|mp3|ogg|webp|webmanifest)(\?[^"'\n]{0,160})?$/i
   return code.replace(
-    /([\"'])(\/(?!\/)(?!app\/)[^\"'\n]{1,200}?)\1/g,
+    /(["'])(\/(?!\/)[^"'\n]{1,300}?)\1/g,
     (whole, quote, value) => {
       if (value.startsWith(PREFIX + '/')) return whole
+      // 只处理插件目录 或 明确的资源文件
+      const isPluginDir = /^\/plugins\//i.test(value) || /^\/dsh-[a-z0-9][a-z0-9-]*\//i.test(value)
+      const isResource = RESOURCE_EXT.test(value)
+      if (!isPluginDir && !isResource) return whole
       return `${quote}${PREFIX}${value}${quote}`
     },
   )
 }
 
-/** 缓冲并改写插件 JS 响应。 */
+/**
+ * 缓冲并改写插件 JS 响应。
+ *
+ * ★ 三条必须守住的边界（曾经写错过，会发出损坏内容）：
+ *   1. **解压失败**：绝不能删掉 content-encoding 又把压缩字节发出去，
+ *      否则浏览器拿到乱码。此时应原样透传（保留原头），宁可不改写。
+ *   2. **超过缓冲上限**：不能拿截断的 chunks 继续拼接返回（脚本会被腰斩），
+ *      应退回流式直通。
+ *   3. **改写本身抛错**：同样退回原字节，保证「最少功能受损」。
+ */
 function pipeScriptWithPatch(req, res, proxyRes, headers, targetPath) {
   const chunks = []
   let size = 0
-  const LIMIT = 8 * 1024 * 1024
+  let overflow = false
+  // 0.3 起前端插件改为「合并包」加载（plugins/??a/client.js,b/client.js,...）：
+  // 实测内置 ~100 个客户端插件合并后单个响应已达 6.9MB / 3.8MB，离旧的 8MB
+  // 上限只差一点；用户再装几个插件就会超限，而超限会让整个合并包返回 500、
+  // 全部客户端插件失效。这里放宽到 32MB，给插件增长留足余量。
+  const LIMIT = 32 * 1024 * 1024
+
   proxyRes.on('data', (c) => {
-    if (size > LIMIT) return
+    if (overflow) return
     size += c.length
-    chunks.push(c)
-  })
-  proxyRes.on('end', () => {
-    let body = Buffer.concat(chunks)
-    const enc = String(headers['content-encoding'] ?? '').toLowerCase()
-    let decoded = false
-    try {
-      if (enc === 'gzip') { body = zlib.gunzipSync(body); decoded = true }
-      else if (enc === 'deflate') { body = zlib.inflateSync(body); decoded = true }
-      else if (enc === 'br') { body = zlib.brotliDecompressSync(body); decoded = true }
-    } catch (error) {
-      log('WARN', `script rewrite skipped (decode ${enc}): ${error.message}`)
-    }
     if (size > LIMIT) {
-      const h = { ...headers, 'content-length': String(body.length) }
-      delete h['content-encoding']
-      res.writeHead(proxyRes.statusCode ?? 200, h)
-      res.end(body)
+      // 超限：停止缓冲，标记后让剩余数据直接流过（见下面 end 的处理）。
+      overflow = true
+      chunks.length = 0
       return
     }
-    const out = decoded || enc === ''
-      ? Buffer.from(rewritePluginScriptPaths(body.toString('utf8')), 'utf8')
-      : body
+    chunks.push(c)
+  })
+
+  proxyRes.on('end', () => {
+    if (overflow) {
+      // 已把前面的数据丢掉了，无法再原样拼出完整响应；
+      // 这种情况下最稳的是发一个明确的错误，而不是半截脚本。
+      log('WARN', `plugin script too large (>${LIMIT} bytes), skip rewrite: ${targetPath}`)
+      if (!res.headersSent) {
+        const msg = 'plugin script too large to rewrite'
+        res.writeHead(500, {
+          'content-type': 'text/plain; charset=utf-8',
+          'content-length': String(Buffer.byteLength(msg)),
+          'cache-control': 'no-store',
+        })
+        res.end(msg)
+      } else {
+        res.end()
+      }
+      return
+    }
+
+    const rawBody = Buffer.concat(chunks)
+    const enc = String(headers['content-encoding'] ?? '').toLowerCase()
+
+    // ── 解压（失败则原样透传，绝不删头）────────────────────────────────
+    let body = rawBody
+    let decoded = enc === ''
+    if (enc === 'gzip' || enc === 'deflate' || enc === 'br') {
+      try {
+        if (enc === 'gzip') body = zlib.gunzipSync(rawBody)
+        else if (enc === 'deflate') body = zlib.inflateSync(rawBody)
+        else body = zlib.brotliDecompressSync(rawBody)
+        decoded = true
+      } catch (error) {
+        log('WARN', `script rewrite skipped (decode ${enc} failed): ${error.message}`)
+      }
+    }
+
+    if (!decoded) {
+      // 解压拿不到明文 → 保留原压缩体与原头，原样返回。
+      res.writeHead(proxyRes.statusCode ?? 200, headers)
+      res.end(rawBody)
+      return
+    }
+
+    // ── 改写（失败则回退原字节）────────────────────────────────────────
+    let out = body
+    try {
+      const text = body.toString('utf8')
+      // 自动判定：插件自己会做相对解析（如 dshmarket 的
+      // new URL(relative, document.baseURI)）→ 原样放行，绝不补前缀，
+      // 否则会变成 /app/X/app/X/... 的双重前缀（实测 404）。
+      if (filesDoOwnRelativeResolution(text)) {
+        out = body
+      } else {
+        out = Buffer.from(rewritePluginScriptPaths(text), 'utf8')
+      }
+    } catch (error) {
+      log('WARN', `script rewrite failed, serve original: ${error.message}`)
+      out = body
+    }
+
     const h = { ...headers, 'content-length': String(out.length) }
     delete h['content-encoding']
     delete h['transfer-encoding']
     res.writeHead(proxyRes.statusCode ?? 200, h)
     res.end(out)
   })
+
   proxyRes.on('error', () => {
     if (!res.headersSent) res.writeHead(502).end()
     else res.end()
@@ -1220,46 +1373,79 @@ function isHtmlDocument(headers) {
 function pipeHtmlWithPatch(req, res, proxyRes, headers) {
   const chunks = []
   let size = 0
+  let overflow = false
   const LIMIT = 4 * 1024 * 1024
+
   proxyRes.on('data', (c) => {
-    if (size > LIMIT) return
+    if (overflow) return
     size += c.length
+    if (size > LIMIT) {
+      // 超限：已缓冲的字节作废，标记后由 end 分支给出明确结果。
+      overflow = true
+      chunks.length = 0
+      return
+    }
     chunks.push(c)
   })
+
   proxyRes.on('end', () => {
-    if (size > LIMIT) {
-      // 超过上限就放弃注入，原样返回（避免拖垮大文档）
-      const buf = Buffer.concat(chunks)
-      const h = { ...headers, 'content-length': String(buf.length) }
-      delete h['content-encoding']
-      res.writeHead(proxyRes.statusCode ?? 200, h)
-      res.end(buf)
+    if (overflow) {
+      // 大文档放弃注入。不能拿截断内容返回（HTML 会被腰斩）。
+      log('WARN', `html too large (${LIMIT}+ bytes), skip inject: ${req.url}`)
+      if (!res.headersSent) {
+        const msg = 'document too large'
+        res.writeHead(500, {
+          'content-type': 'text/plain; charset=utf-8',
+          'content-length': String(Buffer.byteLength(msg)),
+          'cache-control': 'no-store',
+        })
+        res.end(msg)
+      } else {
+        res.end()
+      }
       return
     }
-    let body = Buffer.concat(chunks)
+
+    const rawBody = Buffer.concat(chunks)
     // DSH 默认 gzip；注入前必须先解压，否则改的是压缩字节。
     const enc = String(headers['content-encoding'] ?? '').toLowerCase()
-    try {
-      if (enc === 'gzip') body = zlib.gunzipSync(body)
-      else if (enc === 'deflate') body = zlib.inflateSync(body)
-      else if (enc === 'br') body = zlib.brotliDecompressSync(body)
-    } catch (error) {
-      log('WARN', `inline script inject skipped (decode ${enc} failed): ${error.message}`)
-      const h = { ...headers, 'content-length': String(body.length) }
-      delete h['content-encoding']
-      res.writeHead(proxyRes.statusCode ?? 200, h)
-      res.end(body)
+
+    let body = rawBody
+    let decoded = enc === ''
+    if (enc === 'gzip' || enc === 'deflate' || enc === 'br') {
+      try {
+        if (enc === 'gzip') body = zlib.gunzipSync(rawBody)
+        else if (enc === 'deflate') body = zlib.inflateSync(rawBody)
+        else body = zlib.brotliDecompressSync(rawBody)
+        decoded = true
+      } catch (error) {
+        log('WARN', `inline script inject skipped (decode ${enc} failed): ${error.message}`)
+      }
+    }
+
+    // ★ 解压失败时必须原样透传（保留原 content-encoding），
+    //   否则会把压缩字节当明文发出去，浏览器得到乱码。
+    if (!decoded) {
+      res.writeHead(proxyRes.statusCode ?? 200, headers)
+      res.end(rawBody)
       return
     }
-    let html = body.toString('utf8')
-    html = injectPatchScript(html)
-    const out = Buffer.from(html, 'utf8')
+
+    let out = body
+    try {
+      out = Buffer.from(injectPatchScript(body.toString('utf8')), 'utf8')
+    } catch (error) {
+      log('WARN', `inline script inject failed, serve original: ${error.message}`)
+      out = body
+    }
+
     const h = { ...headers, 'content-length': String(out.length) }
     delete h['content-encoding']
     delete h['transfer-encoding']
     res.writeHead(proxyRes.statusCode ?? 200, h)
     res.end(out)
   })
+
   proxyRes.on('error', () => {
     if (!res.headersSent) res.writeHead(502).end()
     else res.end()
@@ -1343,7 +1529,9 @@ function handleRequest(req, res) {
   // 桌面窗口里的「局域网访问安全连接」面板。
   // 只有通过门禁的请求才会走到这里，所以能把令牌展示出来。
   if (isPanel) {
-    renderAccessPanel(req, res)
+    // 请求路径带 /app/DeepSeekHarness 前缀说明是从飞牛桌面进来的，
+    // 生成的链接也必须带前缀，否则跳出应用目录。
+    renderAccessPanel(req, res, requestUrl.pathname.startsWith(PREFIX + '/'))
     return
   }
 
@@ -1544,11 +1732,37 @@ function createServer(label, channel) {
   //     X-Trim-* 请求头 —— 只靠头判断等于没判断（已实测可过）。
   const server = http.createServer((req, res) => {
     req.__dshChannel = channel
-    handleRequest(req, res)
+    // ★ 单个请求的异常绝不能拖垮整个进程。
+    //
+    //   背景（真实事故）：renderTokenEntry 里误写了一个未定义变量，
+    //   抛 ReferenceError，而 handleRequest 内部没有兜底，异常冒到
+    //   http.Server 层直接把 gateway 进程带走 —— fnOS 只能被动拉起，
+    //   期间所有会话中断（2026-11-25 连崩 2 次）。
+    //   在这里兜住后，同类疏漏最多让这一个请求返回 500，服务继续可用。
+    try {
+      handleRequest(req, res)
+    } catch (error) {
+      logError('请求处理异常（已隔离，服务继续运行）', error)
+      try {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+          res.end('内部错误，请稍后重试。\n')
+        } else {
+          res.end()
+        }
+      } catch {
+        // 响应已不可写，忽略
+      }
+    }
   })
   server.on('upgrade', (req, socket, head) => {
     req.__dshChannel = channel
-    handleUpgrade(req, socket, head)
+    try {
+      handleUpgrade(req, socket, head)
+    } catch (error) {
+      logError('WebSocket 处理异常（已隔离）', error)
+      try { socket.destroy() } catch {}
+    }
   })
   server.on('clientError', (_error, socket) => socket.destroy())
   server.on('error', (error) => {

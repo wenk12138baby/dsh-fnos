@@ -518,7 +518,7 @@ start)
     if [ -z "${NODE_BIN}" ] || [ ! -x "${NODE_BIN}" ]; then
         if command -v python3 >/dev/null 2>&1; then
             if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
-                echo "未找到可用的 Node.js 运行时（需 24.2+）。请先在应用中心安装 Node.js v24。" >> "${TRIM_TEMP_LOGFILE}"
+                echo "未找到可用的 Node.js 运行时（需 24.22.3+ 或 26.13.1+）。请先在应用中心安装 Node.js v24。" >> "${TRIM_TEMP_LOGFILE}"
             fi
             cat > "${APP_VAR}/notice.py" <<'NOTICE'
 import http.server, socketserver, sys
@@ -535,7 +535,7 @@ p{line-height:1.7;margin:8px 0;font-size:14px}
 border-radius:4px;font-size:13px;line-height:1.6}
 </style></head><body><div class="box">
 <h1>需要先安装 Node.js v24</h1>
-<p>DeepSeek Harness 已安装，但没有找到可用的 Node.js 运行时（需要 24.2 或更高版本），服务无法启动。</p>
+<p>DeepSeek Harness 已安装，但没有找到可用的 Node.js 运行时（需要 24.22.3 或更高版本；或 26.13.1 及以上），服务无法启动。</p>
 <p><strong>解决方法：</strong>打开飞牛「应用中心」，安装 <strong>Node.js v24</strong>，
 然后回到应用中心停止并重新启动本应用即可。</p>
 <div class="tip">装好 Node.js v24 后无需其它操作，本应用会自动检测到它。</div>
@@ -577,7 +577,7 @@ NOTICE
             fi
             fail "说明页未能启动，请检查 ${LOG_FILE}"
         fi
-        fail "未找到可用的 Node.js 运行时（需 24.2+）。请先在应用中心安装 Node.js v24。"
+        fail "未找到可用的 Node.js 运行时（需 24.22.3+ 或 26.13.1+）。请先在应用中心安装 Node.js v24。"
     fi
 
     # ── 挑一个空闲的内部端口 ──────────────────────────────────────────────
@@ -594,6 +594,12 @@ NOTICE
     # 显式告诉网关用哪个内部端口，避免网关自己再算一遍（旧版 ±10000 的隐患）。
     export DSH_INTERNAL_PORT="${INTERNAL_PORT}"
     export DSH_SERVICE_PORT="${SERVICE_PORT}"
+    # 内置 dsh 版本号（供面板插件等读取；0.3 起账号登录 RPC 的 client.version
+    # 不再写死，随内核版本自动变化）。读不到就不导出，插件侧有兜底。
+    DSH_APP_VERSION=$(NODE_PATH= "${NODE_BIN}" -e \
+        'try{process.stdout.write(require(process.argv[1]).version)}catch(e){}' \
+        "${APP_DEST}/dsh/node_modules/@deepseek-ai/dsh/package.json" 2>/dev/null || true)
+    [ -n "${DSH_APP_VERSION:-}" ] && export DSH_APP_VERSION
 
     # fnOS 插件自检与自愈：在拉起服务之前修好，避免三个 fnos_* 工具静默消失。
     ensure_fnos_plugin

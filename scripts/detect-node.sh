@@ -2,9 +2,13 @@
 # ============================================================================
 #  detect-node.sh —— 选择一个可用的 Node.js 运行时
 # ============================================================================
-#  DSH 0.2.1-rc.2 依赖 `import.meta.main`，该特性从 Node 24.2.0 起提供。
-#  低于此版本时 dsh 的 CLI 入口与沙箱 runner 会静默不执行，表现为「启动了
-#  但什么也没发生」。所以这里必须做真实的特性探测，不能只看主版本号。
+#  DSH 0.3.0-rc.4 的 engines.node 为 `^24.22.3 || >=26.13.1`：
+#    - 24.x 必须 >= 24.22.3；
+#    - 25.x 不受支持（^24.22.3 只覆盖 24.x，>=26.13.1 不包含 25.x）；
+#    - 26.x 必须 >= 26.13.1；27+ 接受。
+#  另外 DSH 0.2.1-rc.2 起依赖 `import.meta.main`（Node 24.2.0+ 才有），
+#  低于该特性时 dsh 的 CLI 入口与沙箱 runner 会静默不执行，表现为「启动了
+#  但什么也没发生」。所以这里既做版本号筛选，也做 import.meta.main 特性探测。
 #
 #  探测顺序：
 #    1. 应用内置运行时（若本包带了 runtime/node）
@@ -38,22 +42,35 @@ is_usable() {
     [ -n "${bin}" ] || return 1
     [ -x "${bin}" ] || return 1
 
-    # 版本号快速筛选：只接受 v24.2.0 及以上。
-    # 这里不追求完整 semver，只要主版本 >=24 且 (主版本 >24 或 次版本 >=2)。
+    # 版本号筛选：与 DSH 0.3 的 engines.node（^24.22.3 || >=26.13.1）保持一致。
+    # v24.x：次版本 >22，或次版本 ==22 且补丁 >=3；
+    # v25.x：拒绝；v26.x：次版本 >13，或次版本 ==13 且补丁 >=1；v27+：接受。
     local version
     version=$("${bin}" --version 2>/dev/null) || return 1
     case "${version}" in
-        v24.*) ;;
-        v25.*|v26.*|v27.*|v28.*|v29.*|v3[0-9].*) ;;
+        v24.*|v25.*|v26.*|v27.*|v28.*|v29.*|v3[0-9].*) ;;
         *) return 1 ;;
     esac
-    if [ "${version#v24.}" != "${version}" ]; then
-        local minor=${version#v24.}
-        minor=${minor%%.*}
-        case "${minor}" in
-            ''|*[!0-9]*) return 1 ;;
-        esac
-        [ "${minor}" -ge 2 ] || return 1
+    local major minor patch
+    local rest=${version#v}
+    major=${rest%%.*}
+    rest=${rest#*.}
+    minor=${rest%%.*}
+    patch=${rest#*.}
+    patch=${patch%%[!0-9]*}
+    case "${major}" in ''|*[!0-9]*) return 1 ;; esac
+    case "${minor}" in ''|*[!0-9]*) minor=0 ;; esac
+    case "${patch}" in ''|*[!0-9]*) patch=0 ;; esac
+    if [ "${major}" -eq 24 ]; then
+        if [ "${minor}" -lt 22 ]; then return 1; fi
+        if [ "${minor}" -eq 22 ] && [ "${patch}" -lt 3 ]; then return 1; fi
+    elif [ "${major}" -eq 25 ]; then
+        return 1
+    elif [ "${major}" -eq 26 ]; then
+        if [ "${minor}" -lt 13 ]; then return 1; fi
+        if [ "${minor}" -eq 13 ] && [ "${patch}" -lt 1 ]; then return 1; fi
+    elif [ "${major}" -lt 27 ]; then
+        return 1
     fi
 
     # 特性探测：用 --input-type=module 从 stdin 执行，不落盘。

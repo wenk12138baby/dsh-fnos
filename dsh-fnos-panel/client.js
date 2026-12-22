@@ -28,7 +28,21 @@ window.__ModuleLoader__.load({
      *    「未登录」提示。
      */
 
-    const API_BASE = '/plugins/dsh-fnos-panel'
+    /**
+     * 面板接口基址。
+     *
+     * ★ 必须是「相对当前页面」的形式，不能用绝对路径 /plugins/...。
+     *
+     *   应用通过飞牛统一网关部署在子路径 /app/DeepSeekHarness/ 下。
+     *   浏览器里 fetch('/plugins/x') 会解析成 http://NAS:5666/plugins/x，
+     *   前缀 /app/DeepSeekHarness 丢了 → 请求飞到飞牛根路径 → 404/403。
+     *
+     *   早先靠网关注入的前端脚本补前缀兜住，但那段脚本因为会误伤 DSH
+     *   自己的 RPC（改坏了 /api 通道）已被移除。所以这里改用相对路径：
+     *     fetch('plugins/x') → 相对 <base href="./">
+     *   DSH 页面 <base href="./"> 指向 /app/DeepSeekHarness/，正好拼对。
+     */
+    const API_BASE = 'plugins/dsh-fnos-panel'
     const SLOT = 'sidebar.footer.action'
 
     // ── 样式 ────────────────────────────────────────────────────────────────
@@ -155,7 +169,8 @@ window.__ModuleLoader__.load({
 
     // ── 工具函数 ────────────────────────────────────────────────────────────
     async function api(path, init) {
-      const r = await fetch(API_BASE + path, { credentials: 'same-origin', ...init })
+      const url = API_BASE + (path.charAt(0) === '/' ? path : '/' + path)
+      const r = await fetch(url, { credentials: 'same-origin', ...init })
       return await r.json()
     }
 
@@ -207,6 +222,12 @@ window.__ModuleLoader__.load({
       const [info, setInfo] = React.useState(undefined)
       const [err, setErr] = React.useState('')
       const [copied, setCopied] = React.useState('')
+      // 修改令牌：展开态、自定义值、有效期、忙碌、提示
+      const [editOpen, setEditOpen] = React.useState(false)
+      const [draftToken, setDraftToken] = React.useState('')
+      const [draftDays, setDraftDays] = React.useState(30)
+      const [saving, setSaving] = React.useState(false)
+      const [editMsg, setEditMsg] = React.useState(undefined)
 
       React.useEffect(() => {
         let alive = true
@@ -228,6 +249,43 @@ window.__ModuleLoader__.load({
           ? 'http://' + host + ':' + info.port + info.entryPath + '?access_token=' + info.token
           : ''
       const token = info && info.ok ? info.token : ''
+
+      const applyToken = async (custom) => {
+        setSaving(true)
+        setEditMsg(undefined)
+        try {
+          const payload = { days: draftDays }
+          if (custom) {
+            const v = draftToken.trim()
+            if (v === '') {
+              setEditMsg({ kind: 'bad', text: '请先填写自定义令牌，或点「随机生成」' })
+              setSaving(false)
+              return
+            }
+            payload.token = v
+          }
+          const r = await api('/set-token', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+          if (r && r.ok) {
+            setInfo({ ok: true, token: r.token, expiresAt: r.expiresAt, port: r.port, entryPath: r.entryPath })
+            setEditOpen(false)
+            setDraftToken('')
+            setEditMsg({
+              kind: 'ok',
+              text: '令牌已更新，立即生效。旧链接和旧设备上的访问会失效，请重新复制上方新链接。',
+            })
+          } else {
+            setEditMsg({ kind: 'bad', text: (r && r.reason) || '修改失败，请重试' })
+          }
+        } catch (e) {
+          setEditMsg({ kind: 'bad', text: '请求失败：' + e.message })
+        } finally {
+          setSaving(false)
+        }
+      }
 
       const doCopy = async (which, text) => {
         const ok = await copyText(text)
@@ -281,6 +339,113 @@ window.__ModuleLoader__.load({
                 ),
               ),
               React.createElement('div', { style: S.hint }, '如使用软件连接，请在令牌位置输入'),
+            )
+          : null,
+
+        // ── 修改 / 重置令牌 ────────────────────────────────────────────
+        React.createElement(
+          'div',
+          { style: { marginTop: '10px' } },
+          editOpen
+            ? React.createElement(
+                'div',
+                {
+                  style: {
+                    border: '1px solid #e5e7eb',
+                    borderRadius: '10px',
+                    padding: '12px 14px',
+                    background: 'rgba(0,0,0,.02)',
+                  },
+                },
+                React.createElement('label', { style: S.label }, '自定义令牌（可留空，点随机生成）'),
+                React.createElement(
+                  'div',
+                  { style: S.row },
+                  React.createElement('input', {
+                    style: S.input,
+                    placeholder: '至少 16 位，仅限字母数字 _ -',
+                    value: draftToken,
+                    onChange: (e) => {
+                      setDraftToken(e.target.value)
+                      setEditMsg(undefined)
+                    },
+                  }),
+                ),
+                React.createElement(
+                  'div',
+                  { style: { ...S.row, marginTop: '10px' } },
+                  React.createElement('label', { style: { ...S.label, marginBottom: 0, alignSelf: 'center' } }, '有效期'),
+                  React.createElement(
+                    'select',
+                    {
+                      style: { ...S.input, flex: '0 0 auto', width: '130px', fontFamily: 'inherit' },
+                      value: draftDays,
+                      onChange: (e) => setDraftDays(Number(e.target.value)),
+                    },
+                    React.createElement('option', { value: 7 }, '7 天'),
+                    React.createElement('option', { value: 30 }, '30 天'),
+                    React.createElement('option', { value: 90 }, '90 天'),
+                    React.createElement('option', { value: 365 }, '1 年'),
+                  ),
+                ),
+                React.createElement(
+                  'div',
+                  { style: { ...S.row, marginTop: '12px' } },
+                  React.createElement(
+                    'button',
+                    { style: S.btn, disabled: saving, onClick: () => applyToken(false) },
+                    '随机生成',
+                  ),
+                  React.createElement(
+                    'button',
+                    { style: saving ? { ...S.btn, opacity: .6 } : S.btnSolid, disabled: saving, onClick: () => applyToken(true) },
+                    saving ? '保存中…' : '保存自定义',
+                  ),
+                  React.createElement(
+                    'button',
+                    {
+                      style: S.btn,
+                      disabled: saving,
+                      onClick: () => {
+                        setEditOpen(false)
+                        setDraftToken('')
+                        setEditMsg(undefined)
+                      },
+                    },
+                    '取消',
+                  ),
+                ),
+                React.createElement(
+                  'div',
+                  { style: { ...S.hint, marginTop: '8px' } },
+                  '保存后立即生效，旧链接和旧设备上的访问会失效。原令牌会备份为 access-token.env.bak。',
+                ),
+              )
+            : React.createElement(
+                'button',
+                {
+                  style: S.btn,
+                  onClick: () => {
+                    setEditOpen(true)
+                    setEditMsg(undefined)
+                  },
+                },
+                '修改令牌',
+              ),
+        ),
+
+        editMsg
+          ? React.createElement(
+              'div',
+              {
+                style: {
+                  fontSize: '13px',
+                  marginTop: '8px',
+                  color: editMsg.kind === 'ok' ? '#059669' : '#dc2626',
+                  lineHeight: 1.6,
+                },
+              },
+              (editMsg.kind === 'ok' ? '✅ ' : '⚠️ ') + editMsg.text,
             )
           : null,
 
